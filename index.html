@@ -1419,7 +1419,23 @@ function showSessionExpiredScreen() {
     </div>`;
 }
 
+// Total units sold per product, both shops (same rpc_get_product_sales_rank
+// the POS uses). Atsargos lists best-sellers first while browsing; ties and
+// never-sold products keep the catalogue's by-name order. A failed load just
+// leaves the old order.
+var productSalesRank = new Map();
+async function loadProductSalesRank() {
+    const { data, error } = await sb.rpc('rpc_get_product_sales_rank');
+    if (error) return productSalesRank;
+    return new Map((data || []).map(r => [Number(r.product_id), Number(r.units_sold)]));
+}
+function sortBySales(list) {
+    if (!productSalesRank.size) return list;
+    return list.slice().sort((a, b) => (productSalesRank.get(b.id) || 0) - (productSalesRank.get(a.id) || 0));
+}
+
 async function loadCatalog(isRetryAfterRefresh) {
+    const salesRankP = loadProductSalesRank();
     const { data, error } = await sb.rpc('rpc_get_pos_catalog');
     if (error) {
         if (isAuthError(error) && !isRetryAfterRefresh) {
@@ -1437,6 +1453,7 @@ async function loadCatalog(isRetryAfterRefresh) {
         document.getElementById('gridContent').innerHTML = `<div class="empty-state"><i class="fas fa-triangle-exclamation"></i><div>Nepavyko įkelti katalogo.<br>${escapeHtml(error.message)}</div></div>`;
         return;
     }
+    productSalesRank = await salesRankP;
     products = (data || []).map(prod => {
         const variants = [];
         for (const color of (prod.product_colors || [])) {
@@ -1588,6 +1605,7 @@ function searchProducts(rawQuery) {
 }
 
 function applyFilters(list) {
+    if (list === products) list = sortBySales(list); // browsing only; search results keep their own order
     if (activeCategory === null) return list;
     return list.filter(p => (p.category || '—') === activeCategory);
 }
