@@ -2151,6 +2151,21 @@ let salesCurrentDate = todayDateStrLocal();
 let salesLineCache = [];
 let salesStoreTotals = {}; // storeId -> v_daily_sales row or null
 let salesSelectedStoreId = null; // null = every visible store combined; a store id = tapped that store's card to filter the SKU list to just it
+let salesFollowsToday = true; // last load was "today" — so a refresh after midnight rolls forward to the new today instead of keeping yesterday
+
+// Re-fetch whatever Pardavimai is showing, without blanking the list.
+// Used by pull-to-refresh and by forceResync() (app foregrounded / back
+// online) — a phone left open on this page overnight, or one whose
+// Realtime socket died while locked, otherwise kept showing stale totals
+// until the app was killed.
+async function refreshSalesPage() {
+    if (salesFollowsToday && salesCurrentDate !== todayDateStrLocal()) {
+        salesCurrentDate = todayDateStrLocal();
+        salesSelectedStoreId = null;
+        document.getElementById('salesDate').value = salesCurrentDate;
+    }
+    await loadSalesDay(salesCurrentDate, true);
+}
 
 function openSalesPage() {
     salesSelectedStoreId = null;
@@ -2183,7 +2198,8 @@ async function loadSalesDay(dateStr, silent) {
         document.getElementById('salesSummary').innerHTML = `<div class="spinner-block"><i class="fas fa-spinner fa-spin"></i> Kraunama...</div>`;
         document.getElementById('salesLineList').innerHTML = '';
     }
-    document.getElementById('salesLiveDot').classList.toggle('hidden', dateStr !== todayDateStrLocal());
+    salesFollowsToday = dateStr === todayDateStrLocal();
+    document.getElementById('salesLiveDot').classList.toggle('hidden', !salesFollowsToday);
 
     const dayStart = new Date(`${dateStr}T00:00:00`).toISOString();
     const dayEnd = new Date(`${dateStr}T23:59:59.999`).toISOString();
@@ -2812,7 +2828,7 @@ async function forceResync() {
         if (data && data.session) sb.realtime.setAuth(data.session.access_token);
     } catch (e) {}
     subscribeRealtime();
-    await Promise.all([loadCatalog(), loadRequests()]);
+    await Promise.all([loadCatalog(), loadRequests(), isPageActive('sales') ? refreshSalesPage() : null]);
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') forceResync(); });
 window.addEventListener('online', forceResync);
@@ -2988,6 +3004,7 @@ function attachPullToRefresh(scrollEl, onRefresh) {
 
 attachPullToRefresh(document.getElementById('gridScroll'), async () => { await loadCatalog(); toast('Katalogas atnaujintas.', 'success'); });
 attachPullToRefresh(document.getElementById('reqBody'), async () => { await loadRequests(); toast('Užklausos atnaujintos.', 'success'); });
+attachPullToRefresh(document.getElementById('salesLineList'), async () => { await refreshSalesPage(); toast('Pardavimai atnaujinti.', 'success'); });
 
 /* ============================================================
    MANAGE CATALOGUE (mobile) — admin/manager only, same gate as
