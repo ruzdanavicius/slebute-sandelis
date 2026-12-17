@@ -197,6 +197,8 @@ img { -webkit-user-drag: none; }
 .color-swatch { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgba(36,22,30,0.15); flex-shrink: 0; }
 .color-group-head span { font-weight: 700; font-size: 0.88rem; }
 .size-card { background: var(--card-bg); border: var(--glass-border); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+.size-card.scanned { border: 2px solid var(--accent-color); background: var(--accent-tint); }
+.scanned-tag { font-size: 0.62rem; font-weight: 800; color: var(--accent-color); border: 1px solid var(--accent-color); border-radius: 6px; padding: 1px 5px; margin-left: 6px; background: #fff; vertical-align: middle; }
 .size-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .size-card-title { font-weight: 700; font-size: 0.86rem; }
 .size-card-sub { font-size: 0.7rem; color: var(--text-secondary); }
@@ -1668,6 +1670,18 @@ async function openBarcodeScanner(targetInputId) {
                 const code = (decodedText || '').trim();
                 if (!code) return;
                 closeBarcodeScanner();
+                // Atsargos + the exact SKU from a label QR: open that model with
+                // the scanned size highlighted and scrolled into view.
+                if (_scanTargetInputId === 'searchInput') {
+                    const hit = findVariantBySkuLocal(code);
+                    if (hit) {
+                        try { playPing(); } catch (e) {}
+                        const inp0 = document.getElementById('searchInput');
+                        inp0.value = code; inp0.dispatchEvent(new Event('input', { bubbles: true }));
+                        openProductSheet(hit.p.id, hit.v.id);
+                        return;
+                    }
+                }
                 try { playPing(); } catch (e) {}
                 const inp = document.getElementById(_scanTargetInputId) || document.getElementById('searchInput');
                 if (inp) {
@@ -1802,7 +1816,14 @@ function closeStorageSiblingHintOnOutsideClick() {
 /* ============================================================
    PRODUCT DETAIL SHEET
    ============================================================ */
-function openProductSheet(productId) {
+function findVariantBySkuLocal(code) {
+    const q = String(code || '').trim().toLowerCase();
+    if (!q) return null;
+    for (const p of products) for (const v of p.variants) if ((v.sku || '').toLowerCase() === q) return { p, v };
+    return null;
+}
+
+function openProductSheet(productId, scannedVariantId) {
     const p = products.find(x => x.id === productId);
     if (!p) return;
     const psImg = document.getElementById('psImg');
@@ -1836,10 +1857,10 @@ function openProductSheet(productId) {
                 const storageNote = (st.storage || 0) > 0 ? ` <span class="pill-storage-note">(${st.storage} Sandėlyje)</span>` : '';
                 return `<span class="store-stock-pill ${cls}"><span class="loc">${escapeHtml(s.name)}</span><span class="qty">${st.quantity}${storageNote}</span></span>`;
             }).join('');
-            return `<div class="size-card">
+            return `<div class="size-card${v.id === scannedVariantId ? ' scanned' : ''}" data-vid="${v.id}">
                 <div class="size-card-top">
                     <div>
-                        <div class="size-card-title">${escapeHtml(v.size)} ${v.isClearance ? '<span class="pcard-sale" style="position:static;display:inline-block;">NUOLAIDA</span>' : ''}</div>
+                        <div class="size-card-title">${escapeHtml(v.size)} ${v.isClearance ? '<span class="pcard-sale" style="position:static;display:inline-block;">NUOLAIDA</span>' : ''}${v.id === scannedVariantId ? '<span class="scanned-tag">NUSKENUOTA</span>' : ''}</div>
                         <div class="size-card-sub">${escapeHtml(v.sku || '')}</div>
                     </div>
                     <div class="size-card-price">€${Number(v.price||0).toFixed(2)}</div>
@@ -1858,6 +1879,7 @@ function openProductSheet(productId) {
     document.getElementById('psBody').innerHTML = body || `<div class="empty-state"><i class="fas fa-box-open"></i><div>Šis modelis dar neturi dydžių.</div></div>`;
     document.getElementById('productScrim').classList.add('open');
     document.getElementById('productSheet').classList.add('open');
+    if (scannedVariantId) setTimeout(() => document.querySelector(`#psBody .size-card[data-vid="${scannedVariantId}"]`)?.scrollIntoView({ block: 'center' }), 60);
 }
 
 function closeProductSheet() {
