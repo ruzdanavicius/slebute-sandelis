@@ -1151,20 +1151,20 @@ function supplierMatchesToken(s, token) {
     if (SUPPLIER_ACTIVE_KEYWORDS.includes(token)) return s.is_active;
     if (SUPPLIER_INACTIVE_KEYWORDS.includes(token)) return !s.is_active;
     return (
-        (s.name || '').toLowerCase().includes(token) ||
-        (s.contact_person || '').toLowerCase().includes(token) ||
-        (s.phone || '').toLowerCase().includes(token) ||
-        (s.email || '').toLowerCase().includes(token) ||
-        (s.address || '').toLowerCase().includes(token) ||
-        (s.website || '').toLowerCase().includes(token) ||
-        (s.social_media || '').toLowerCase().includes(token) ||
-        (s.vat_number || '').toLowerCase().includes(token) ||
-        (s.notes || '').toLowerCase().includes(token)
+        normalizeLt(s.name).includes(token) ||
+        normalizeLt(s.contact_person).includes(token) ||
+        normalizeLt(s.phone).includes(token) ||
+        normalizeLt(s.email).includes(token) ||
+        normalizeLt(s.address).includes(token) ||
+        normalizeLt(s.website).includes(token) ||
+        normalizeLt(s.social_media).includes(token) ||
+        normalizeLt(s.vat_number).includes(token) ||
+        normalizeLt(s.notes).includes(token)
     );
 }
 
 function searchSuppliers(rawQuery) {
-    const q = (rawQuery || '').trim().toLowerCase();
+    const q = normalizeLt(rawQuery).trim();
     if (!q) return suppliers;
     const tokens = q.split(/\s+/).filter(Boolean);
     return suppliers.filter(s => tokens.every(tok => supplierMatchesToken(s, tok)));
@@ -1519,10 +1519,8 @@ const SALE_SEARCH_KEYWORDS = ['sale', 'clearance', 'markdown', 'nuolaida', 'nuol
 const STORAGE_SEARCH_KEYWORDS = ['storage', 'warehouse', 'stockroom', 'sandėlis', 'sandelis', 'sandėlyje', 'sandelyje'];
 
 // Strips Lithuanian diacritics so "sandel"/"pasil"/"seskin" (fast, no
-// special-character typing) matches "sandėlis"/"Pašilaičiai"/"Šeškinė" —
-// used everywhere below a token gets compared against a keyword or a
-// store name, never against free-text fields (name/description etc. stay
-// plain substring matches, same as before).
+// special-character typing) matches "sandėlis"/"Pašilaičiai"/"Šeškinė", and
+// "svarkas" finds "švarkas" — every search box compares through this.
 function normalizeLt(s) {
     return String(s || '').toLowerCase()
         .replace(/[ąà]/g, 'a').replace(/[čć]/g, 'c').replace(/[ęė]/g, 'e')
@@ -1533,7 +1531,7 @@ function normalizeLt(s) {
 // noise (e.g. "sa" shouldn't match half the keyword list); 4+ chars may
 // match any keyword's prefix, diacritic-insensitive.
 function matchesKeywordList(token, keywords) {
-    if (token.length < 4) return keywords.includes(token);
+    if (token.length < 4) return keywords.some(k => normalizeLt(k) === token);
     const nt = normalizeLt(token);
     return keywords.some(k => normalizeLt(k).startsWith(nt));
 }
@@ -1546,10 +1544,22 @@ const COLOR_ALIASES = {
     purple: 'violetine', orange: 'oranzine', beige: 'smelio', navy: 'tamsiai melyna', cream: 'kreminis'
 };
 
+// A token typed as the start of a style code: category number + dash ("06-",
+// "06-23"). It must match the START of the style code and nothing else.
+const isStyleCodeToken = token => /^[01]\d-/.test(token);
+// SKUs are generated ("SKU-4706-38-e5cd"), so any digits in them are accidental:
+// searching "06-" used to pull in trousers 04-1077 through that SKU. Digits-only
+// text therefore never looks inside a SKU, only the whole number after "SKU-"
+// counts. Text with a letter ("sku-47", "e5cd") still matches anywhere.
+function skuMatchesToken(sku, token) {
+    const s = (sku || '').toLowerCase();
+    return /[a-z]/.test(token) ? s.includes(token) : s === 'sku-' + token;
+}
+
 function productHasSupplierMatch(p, token) {
     if (!p.supplierId) return false;
     const sup = supplierPicker.find(s => s.id === p.supplierId);
-    return !!sup && sup.name.toLowerCase().includes(token);
+    return !!sup && normalizeLt(sup.name).includes(token);
 }
 function productHasClearanceVariant(p) { return p.variants.some(v => v.isClearance); }
 // Any store, not just one — this app is a cross-store lookup tool by
@@ -1577,28 +1587,29 @@ function productHasStoreMatch(p, token) {
 }
 
 function productMatchesToken(p, token) {
+    if (isStyleCodeToken(token)) return (p.base_barcode || '').toLowerCase().startsWith(token) || p.variants.some(v => skuMatchesToken(v.sku, token));
     if (matchesKeywordList(token, SALE_SEARCH_KEYWORDS) && productHasClearanceVariant(p)) return true;
     if (matchesKeywordList(token, STORAGE_SEARCH_KEYWORDS) && productHasStorageVariant(p)) return true;
     if (productHasStoreMatch(p, token)) return true;
     const colorAlias = COLOR_ALIASES[token];
     return (
-        p.name.toLowerCase().includes(token) ||
-        (p.base_barcode || '').toLowerCase().includes(token) ||
-        (p.description || '').toLowerCase().includes(token) ||
-        (p.composition || '').toLowerCase().includes(token) ||
-        (p.category || '').toLowerCase().includes(token) ||
+        normalizeLt(p.name).includes(token) ||
+        normalizeLt(p.base_barcode).includes(token) ||
+        normalizeLt(p.description).includes(token) ||
+        normalizeLt(p.composition).includes(token) ||
+        normalizeLt(p.category).includes(token) ||
         productHasSupplierMatch(p, token) ||
         p.variants.some(v =>
-            (v.sku || '').toLowerCase().includes(token) ||
-            (v.colorName || '').toLowerCase().includes(token) ||
+            skuMatchesToken(v.sku, token) ||
+            normalizeLt(v.colorName).includes(token) ||
             (colorAlias && normalizeLt(v.colorName || '').includes(colorAlias)) ||
-            (v.isClearance && (v.clearanceReason || '').toLowerCase().includes(token))
+            (v.isClearance && normalizeLt(v.clearanceReason).includes(token))
         )
     );
 }
 
 function searchProducts(rawQuery) {
-    const q = (rawQuery || '').trim().toLowerCase();
+    const q = normalizeLt(rawQuery).trim();
     if (!q) return products;
     const tokens = q.split(/\s+/).filter(Boolean);
     return products.filter(p => tokens.every(tok => productMatchesToken(p, tok)));
@@ -2515,7 +2526,7 @@ function renderMc() {
     const cats = [...new Set(rows.filter(r => !sup || r.supKey === sup).map(r => r.cat))].sort((a, b) => a.localeCompare(b, 'lt'));
     const cat = mcSelectOptions(document.getElementById('mcCategory'), 'Visos kategorijos', cats.map(c => ({ value: c, label: c })));
     const sort = document.getElementById('mcSort').value;
-    mcView = rows.filter(r => (!sup || r.supKey === sup) && (!cat || r.cat === cat) && mcTerms.every(tm => r.hay.includes(tm)));
+    mcView = rows.filter(r => (!sup || r.supKey === sup) && (!cat || r.cat === cat) && mcTerms.every(tm => isStyleCodeToken(tm) ? (r.p.base_barcode || '').toLowerCase().startsWith(tm) : r.hay.includes(tm)));
     const byCode = (a, b) => mcCodeKey(a.p.base_barcode).localeCompare(mcCodeKey(b.p.base_barcode));
     mcView.sort(sort === 'code' ? byCode : (a, b) => ((a.total - b.total) * (sort === 'asc' ? 1 : -1)) || byCode(a, b));
 
@@ -3554,7 +3565,7 @@ function mcOnSupplierInput() {
     const raw = input.value.trim();
     if (!raw) document.getElementById('mc_supplier_id').value = '';
     const q = raw.toLowerCase();
-    const matches = (q ? supplierPicker.filter(s => s.name.toLowerCase().includes(q)) : supplierPicker).slice(0, 8);
+    const matches = (q ? supplierPicker.filter(s => normalizeLt(s.name).includes(normalizeLt(q))) : supplierPicker).slice(0, 8);
     const exactMatch = supplierPicker.some(s => s.name.toLowerCase() === q);
     let html = matches.map(s => `<div class="autocomplete-item" onmousedown="mcSelectSupplier(${s.id}, '${escapeHtml(s.name).replace(/'/g, "\\'")}')">${escapeHtml(s.name)}</div>`).join('');
     if (q && !exactMatch) {
