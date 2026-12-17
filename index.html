@@ -2298,14 +2298,17 @@ function renderSalesSummary(storeIds) {
 // share of the order's own line-level subtotal, same ratio the refund flow
 // already uses at sale time.
 function round2(n) { return Math.round(n * 100) / 100; }
+// Sale items (SKU ends in -S<pct> or -SALE-xxxx) never get a basket discount,
+// so they take no share of it here either — same rule as the POS.
+function isSaleSku(sku) { return /-S(\d{1,2}[A-Z]?|ALE-[0-9a-f]{4})$/.test(sku || ''); }
 function computeOrderSubtotals(lines) {
     const totals = new Map();
-    for (const l of lines) totals.set(l.order_id, (totals.get(l.order_id) || 0) + Number(l.total_price));
+    for (const l of lines) if (!isSaleSku(l.sku)) totals.set(l.order_id, (totals.get(l.order_id) || 0) + Number(l.total_price));
     return totals;
 }
 function basketDiscountShare(l, orderSubtotals) {
     const orderDisc = Number(l.order_discount_amount) || 0;
-    if (orderDisc <= 0) return 0;
+    if (orderDisc <= 0 || isSaleSku(l.sku)) return 0;
     const orderSub = orderSubtotals.get(l.order_id) || 0;
     if (orderSub <= 0) return 0;
     return round2(orderDisc * (Number(l.total_price) / orderSub));
