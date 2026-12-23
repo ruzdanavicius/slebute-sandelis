@@ -1436,62 +1436,278 @@ function sortBySales(list) {
     return list.slice().sort((a, b) => (productSalesRank.get(b.id) || 0) - (productSalesRank.get(a.id) || 0));
 }
 
-async function loadCatalog(isRetryAfterRefresh) {
-    const salesRankP = loadProductSalesRank();
-    const { data, error } = await sb.rpc('rpc_get_pos_catalog');
-    if (error) {
-        if (isAuthError(error) && !isRetryAfterRefresh) {
-            try {
-                const { data: refreshed } = await sb.auth.refreshSession();
-                if (refreshed && refreshed.session) {
-                    sb.realtime.setAuth(refreshed.session.access_token);
-                    return loadCatalog(true);
-                }
-            } catch (e) { /* fall through to the sign-in-again screen below */ }
-            showSessionExpiredScreen();
-            return;
-        }
-        if (isAuthError(error)) { showSessionExpiredScreen(); return; }
-        document.getElementById('gridContent').innerHTML = `<div class="empty-state"><i class="fas fa-triangle-exclamation"></i><div>Nepavyko įkelti katalogo.<br>${escapeHtml(error.message)}</div></div>`;
-        return;
-    }
-    productSalesRank = await salesRankP;
-    products = (data || []).map(prod => {
-        const variants = [];
-        for (const color of (prod.product_colors || [])) {
-            for (const v of (color.product_variants || [])) {
-                if (!v.is_active) continue;
-                const stockByLocation = {};
-                for (const i of (v.inventory || [])) {
-                    // storage is per (variant, location), same row `quantity`
-                    // already lives on — a SKU's storage count at one store
-                    // is independent of its storage count at another.
-                    stockByLocation[i.location_id] = { quantity: i.quantity, reserved: i.reserved_quantity, threshold: i.safety_stock_threshold, storage: i.storage_quantity || 0 };
-                }
-                variants.push({
-                    id: v.id, size: v.size, sku: v.sku, price: v.price,
-                    colorId: color.id, colorName: color.color_name, colorHex: color.color_hex,
-                    isClearance: !!v.is_clearance, clearanceReason: v.clearance_reason || null,
-                    stockByLocation
-                });
+// One product as the database returns it -> the shape every screen here reads.
+// Used for the full load and for single changed products alike.
+function mapCatalogProduct(prod) {
+    const variants = [];
+    for (const color of (prod.product_colors || [])) {
+        for (const v of (color.product_variants || [])) {
+            if (!v.is_active) continue;
+            const stockByLocation = {};
+            for (const i of (v.inventory || [])) {
+                // storage is per (variant, location), same row `quantity`
+                // already lives on — a SKU's storage count at one store
+                // is independent of its storage count at another.
+                stockByLocation[i.location_id] = { quantity: i.quantity, reserved: i.reserved_quantity, threshold: i.safety_stock_threshold, storage: i.storage_quantity || 0 };
             }
+            variants.push({
+                id: v.id, size: v.size, sku: v.sku, price: v.price,
+                colorId: color.id, colorName: color.color_name, colorHex: color.color_hex,
+                isClearance: !!v.is_clearance, clearanceReason: v.clearance_reason || null,
+                stockByLocation
+            });
         }
-        return {
-            id: prod.id, name: prod.name, base_barcode: prod.base_barcode, description: prod.description,
-            image_url: prod.image_url, category: prod.category, size_range: prod.size_range,
-            composition: prod.composition, supplierId: prod.supplier_id, variants
-        };
-    });
-    // A background reload (realtime inventory patch) must not clear
-    // whatever the person is currently searching for or filtered to —
-    // re-run the same search against the fresh product list instead of
-    // resetting to the full catalog.
+    }
+    return {
+        id: prod.id, name: prod.name, base_barcode: prod.base_barcode, description: prod.description,
+        image_url: prod.image_url, category: prod.category, size_range: prod.size_range,
+        composition: prod.composition, supplierId: prod.supplier_id, variants
+    };
+}
+
+/* ---------------- Keeping the catalogue current ----------------
+   The whole catalogue is ~250 KB compressed and used to be downloaded again
+   after every stock change in either shop, on every open phone. Now:
+     - loadCatalog()  downloads everything: on opening the app, on pull-to-
+       refresh, and from time to time while in use (maybeFullRefresh).
+     - syncCatalog()  asks rpc_get_catalog_changes only for the products that
+       changed since `catalogCursor` and swaps those in. Every write anywhere
+       (till, phone, nightly job) is announced through the catalog_changes
+       table; see subscribeRealtime().
+   The cursor always comes from BEFORE the data it goes with, so a change that
+   lands during a download is fetched next time instead of being lost.
+   Everything runs one at a time through catalogQueue(). Each answer also
+   carries the database's own totals: if our copy adds up differently twice in
+   a row, it is downloaded again (checkCatalogTotals).
+   If the changes function fails, this falls back to the full download. */
+const CATALOG_FULL_EVERY_MS = 4 * 3600 * 1000 + Math.floor(Math.random() * 10 * 60 * 1000); // spread out, so phones don't all load at once
+const CATALOG_RETRY_MS = 15000;
+let catalogCursor = null;
+let catalogLoadedAt = 0;
+let catalogBusy = Promise.resolve();
+let catalogQueuedFull = null, catalogQueuedSync = null;   // asked for, not started yet
+let catalogRequest = null;                                // { abort, startedAt } of the request in flight
+let catalogRetryTimer = null, catalogSyncTimer = null;
+let catalogMismatches = 0, catalogMismatchFullAt = 0;
+let lastUserActivityAt = Date.now();
+let gridIds = null;                                       // product ids on screen, null = the grid shows something else
+
+function catalogQueue(job) {
+    catalogBusy = catalogBusy.then(job).catch(e => { console.error('catalog', e); return false; });
+    return catalogBusy;
+}
+
+// With a time limit: a request left hanging by a phone that lost signal or
+// went to sleep must not hold up everything queued behind it. The full
+// download gets longer, so it can still finish on a weak signal.
+const waitAtMost = (promise, ms, otherwise) => Promise.race([promise, new Promise(res => setTimeout(() => res(otherwise), ms))]);
+async function catalogRpc(name, args, isRetryAfterRefresh) {
+    const ctl = new AbortController();
+    const mine = catalogRequest = { abort: () => ctl.abort(), startedAt: Date.now() };
+    const timer = setTimeout(mine.abort, name === 'rpc_get_pos_catalog' ? 180000 : 30000);
+    let res;
+    try { res = await sb.rpc(name, args).abortSignal(ctl.signal); }
+    catch (error) { res = { data: null, error }; }
+    finally { clearTimeout(timer); if (catalogRequest === mine) catalogRequest = null; }
+    if (res.error && isAuthError(res.error) && !isRetryAfterRefresh) {
+        try {
+            const { data: refreshed } = await waitAtMost(sb.auth.refreshSession(), 20000, { data: null });
+            if (refreshed && refreshed.session) {
+                sb.realtime.setAuth(refreshed.session.access_token);
+                return catalogRpc(name, args, true);
+            }
+        } catch (e) { /* the caller shows the sign-in-again screen */ }
+    }
+    return res;
+}
+
+function isConnectionError(error) {
+    return !navigator.onLine || /abort|failed to fetch|networkerror|load failed|network request failed|timeout/i.test(String((error && (error.name + ' ' + error.message)) || error || ''));
+}
+
+function retryCatalogLater() {
+    if (!catalogRetryTimer) catalogRetryTimer = setTimeout(() => { catalogRetryTimer = null; syncCatalog(); }, CATALOG_RETRY_MS);
+}
+
+// Both resolve to true when the copy on this phone is current.
+function loadCatalog(reason) {
+    if (!catalogQueuedFull) catalogQueuedFull = catalogQueue(() => { catalogQueuedFull = null; return runFullLoad(reason || 'open'); });
+    return catalogQueuedFull;
+}
+function syncCatalog() {
+    if (catalogQueuedFull) return catalogQueuedFull;
+    if (!catalogQueuedSync) catalogQueuedSync = catalogQueue(() => { catalogQueuedSync = null; return runSync(); });
+    return catalogQueuedSync;
+}
+// For announcements: a delivery or a multi-item sale is many at once, so wait
+// a moment and fetch them together. Hidden = nobody looking; waking up syncs.
+function queueCatalogSync() {
+    if (catalogSyncTimer || document.visibilityState === 'hidden') return;
+    catalogSyncTimer = setTimeout(() => { catalogSyncTimer = null; syncCatalog(); }, 400);
+}
+
+async function runFullLoad(reason) {
+    const startedAt = Date.now();
+    // Only decides the order of the cards, so never hold the catalogue up for it.
+    const salesRankP = loadProductSalesRank().then(rank => { productSalesRank = rank; }).catch(() => {});
+    // First catch up / get the bookmark, then download.
+    const ch = await catalogRpc('rpc_get_catalog_changes', { p_since: catalogCursor });
+    const caughtUp = !ch.error && catalogCursor !== null && !ch.data.full_needed;
+    if (caughtUp) mergeCatalogChanges(ch.data);
+    const before = caughtUp ? new Map(products.map(p => [p.id, catalogFingerprint(p)])) : null;
+
+    const { data, error } = await catalogRpc('rpc_get_pos_catalog');
+    if (error) {
+        if (isAuthError(error)) { gridIds = null; showSessionExpiredScreen(); return false; }
+        retryCatalogLater();
+        if (products.length) { if (caughtUp) { catalogCursor = ch.data.cursor; renderCatalogViews(null); } return false; } // keep showing what we have
+        gridIds = null;
+        document.getElementById('gridContent').innerHTML = `<div class="empty-state"><i class="fas fa-triangle-exclamation"></i><div>Nepavyko įkelti katalogo.<br>${isConnectionError(error) ? 'Silpnas ryšys — bandoma dar kartą...' : escapeHtml(error.message)}</div></div>`;
+        return false;
+    }
+    await waitAtMost(salesRankP, 2000);
+    products = (data || []).map(mapCatalogProduct);
+    catalogCursor = ch.error ? null : ch.data.cursor;
+    catalogLoadedAt = Date.now();
+    renderCatalogViews(null);
+    if (before) await reportCatalogDrift(before, reason, startedAt);
+    return true;
+}
+
+async function runSync() {
+    if (!PROFILE) return false;
+    if (catalogCursor === null) return runFullLoad('no_cursor');
+    const { data, error } = await catalogRpc('rpc_get_catalog_changes', { p_since: catalogCursor });
+    if (error) {
+        if (isAuthError(error)) { gridIds = null; showSessionExpiredScreen(); return false; }
+        if (isConnectionError(error)) { retryCatalogLater(); return false; }
+        catalogCursor = null;
+        return runFullLoad('sync_failed');
+    }
+    if (data.full_needed) return runFullLoad('full_needed');
+    const changed = mergeCatalogChanges(data);
+    catalogCursor = data.cursor;
+    if (changed.size || gridIds === null) renderCatalogViews(changed);
+    checkCatalogTotals(data.totals);
+    return true;
+}
+
+// Swaps the changed products into `products`; returns the ids that changed.
+function mergeCatalogChanges(data) {
+    const incoming = (data.products || []).map(mapCatalogProduct);
+    const changed = new Set([...incoming.map(p => p.id), ...(data.removed || [])]);
+    if (!changed.size) return changed;
+    const fresh = new Map(incoming.map(p => [p.id, p]));
+    // Same name: same place in the list. New or renamed: into its by-name place.
+    const next = [];
+    for (const p of products) {
+        const n = fresh.get(p.id);
+        if (n && n.name === p.name) { next.push(n); fresh.delete(p.id); }
+        else if (!changed.has(p.id)) next.push(p);
+    }
+    for (const n of fresh.values()) {
+        const at = next.findIndex(p => String(p.name).localeCompare(String(n.name), 'lt') > 0);
+        next.splice(at === -1 ? next.length : at, 0, n);
+    }
+    products = next;
+    return changed;
+}
+
+// Redraws whatever shows catalogue data. `changed` = ids that changed, null =
+// everything. Must not clear what the person is searching for or filtered to.
+function renderCatalogViews(changed) {
     const q = document.getElementById('searchInput').value;
     lastSearchResults = q ? searchProducts(q) : null;
     renderCategoryChips();
-    renderGrid(applyFilters(lastSearchResults !== null ? lastSearchResults : products));
+    const list = applyFilters(lastSearchResults !== null ? lastSearchResults : products);
+    if (!changed || !patchGridCards(list, changed)) renderGrid(list);
     if (mcActive()) mcScheduleRender(250);
+    refreshOpenProductSheet(changed);
+    if (document.getElementById('catListItems') && document.getElementById('catSheet').classList.contains('open')) renderCatalogListItems();
 }
+
+// Same cards in the same order: replace only the ones that changed, so the
+// rest of the grid (and its photos) stays untouched.
+function patchGridCards(list, changed) {
+    const cards = document.querySelector('#gridContent > .product-grid');
+    if (!gridIds || !cards || cards.children.length !== list.length || gridIds.length !== list.length) return false;
+    if (list.some((p, i) => p.id !== gridIds[i])) return false;
+    list.forEach((p, i) => { if (changed.has(p.id)) cards.children[i].outerHTML = productCardHtml(p); });
+    return true;
+}
+
+// The open product sheet follows changes too, but never while someone is
+// filling in a transfer request in it: then it waits until that form closes
+// (openSheetOutdated).
+let openSheetOutdated = false;
+function refreshOpenProductSheet(changed) {
+    if (!document.getElementById('productSheet').classList.contains('open')) return;
+    const id = Number(document.getElementById('psImg').dataset.pid);
+    if (changed && !changed.has(id) && !openSheetOutdated) return;
+    openSheetOutdated = !!document.querySelector('#psBody .transfer-form.open');
+    if (openSheetOutdated) return;
+    const p = products.find(x => x.id === id);
+    if (p) renderProductSheet(p, openSheetScannedVariantId);
+}
+
+// Our copy must add up to the database's own totals. One difference can be a
+// change made this very moment; the same again seconds later is a real gap.
+function catalogTotals() {
+    const t = { styles: products.length, variants: 0, price_sum: 0, quantity: 0, reserved: 0, storage: 0 };
+    for (const p of products) for (const v of p.variants) {
+        t.variants++;
+        t.price_sum += Math.round(Number(v.price || 0) * 100);
+        for (const id in v.stockByLocation) {
+            const s = v.stockByLocation[id];
+            t.quantity += s.quantity || 0; t.reserved += s.reserved || 0; t.storage += s.storage || 0;
+        }
+    }
+    return t;
+}
+function checkCatalogTotals(expected) {
+    if (!expected) return;
+    const mine = catalogTotals();
+    const off = Object.keys(mine).filter(k => mine[k] !== (k === 'price_sum' ? Math.round(Number(expected[k]) * 100) : Number(expected[k])));
+    if (!off.length) { catalogMismatches = 0; return; }
+    if (++catalogMismatches === 1) { setTimeout(syncCatalog, 3000); return; }
+    catalogMismatches = 0;
+    if (Date.now() - catalogMismatchFullAt < 3600 * 1000) return; // a full load didn't settle it: don't keep downloading
+    catalogMismatchFullAt = Date.now();
+    TRACK.track('catalog_mismatch', { off: off.join(',') });
+    loadCatalog('mismatch');
+}
+
+// Proof that syncing works: after a full download, compare it with the copy we
+// had. Products that changed during the download are left out.
+function catalogFingerprint(p) {
+    return JSON.stringify([p.name, p.base_barcode, p.description, p.image_url, p.category, p.size_range, p.composition, p.supplierId,
+        p.variants.slice().sort((a, b) => a.id - b.id)]);
+}
+async function reportCatalogDrift(before, reason, startedAt) {
+    const after = new Map(products.map(p => [p.id, catalogFingerprint(p)]));
+    const { data, error } = await catalogRpc('rpc_get_catalog_changes', { p_since: catalogCursor });
+    if (error || data.full_needed) return;
+    const during = mergeCatalogChanges(data);
+    catalogCursor = data.cursor;
+    if (during.size) renderCatalogViews(during);
+    const ids = [...new Set([...before.keys(), ...after.keys()])].filter(id => !during.has(id) && before.get(id) !== after.get(id));
+    TRACK.track('catalog_full', { reason, products: after.size, drift: ids.length, ids: ids.slice(0, 20) }, { ms: Date.now() - startedAt });
+}
+
+// A full download now and then as a safety net: first use of the day, then
+// every 4 hours. Only while someone is using the app, and never over an open
+// sheet or form.
+function maybeFullRefresh() {
+    if (!PROFILE || !catalogLoadedAt || catalogQueuedFull || !navigator.onLine || document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    const newDay = new Date(catalogLoadedAt).toDateString() !== new Date(now).toDateString();
+    if (!newDay && now - catalogLoadedAt < CATALOG_FULL_EVERY_MS) return;
+    if (now - lastUserActivityAt > 5 * 60 * 1000) return;
+    if (['productSheet', 'catSheet'].some(id => document.getElementById(id).classList.contains('open'))) return;
+    loadCatalog(newDay ? 'new_day' : 'timed');
+}
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { lastUserActivityAt = Date.now(); }, { capture: true, passive: true }));
+setInterval(maybeFullRefresh, 60 * 1000);
 
 function totalStockForProduct(p) {
     let total = 0;
@@ -1737,36 +1953,39 @@ function setCategory(cat) {
 
 function renderGrid(list) {
     const cont = document.getElementById('gridContent');
+    gridIds = list.map(p => p.id);
     if (!list.length) {
         cont.innerHTML = `<div class="empty-state"><i class="fas fa-shirt"></i><div>Nieko nerasta pagal šią paiešką.</div></div>`;
         return;
     }
-    cont.innerHTML = `<div class="product-grid">` + list.map(p => {
-        const total = totalStockForProduct(p);
-        const dot = productStatusClass(p);
-        const sale = productHasClearanceVariant(p);
-        // Same optional, tap-to-reveal hint as the desktop POS grid — shows
-        // up on any filtered/searched card the moment that style has any
-        // size/color sitting in storage at either store. Never affects the
-        // card's own stock total, which stays display-only by design; and
-        // if nothing's in storage, no icon renders at all — the card looks
-        // exactly as it always has.
-        const siblings = productStorageSiblings(p.id);
-        const storageHint = siblings.length
-            ? `<i class="fas fa-box-archive storage-hint-icon" onclick="toggleStorageSiblingHint(event, ${p.id})"></i>`
-            : '';
-        return `<div class="pcard" onclick="openProductSheet(${p.id})">
-            <div class="pcard-img-wrap">
-                ${photoTagHTML(p.image_url, '', true)}
-                ${sale ? `<span class="pcard-sale">NUOLAIDA</span>` : ''}
-                <span class="pcard-stock-dot ${dot}"></span>
-            </div>
-            <div class="pcard-body">
-                <div class="pcard-name">${escapeHtml(p.name)} ${storageHint}</div>
-                <div class="pcard-meta"><span>${escapeHtml(p.base_barcode || '—')}</span><span class="pcard-total">${total} vnt.</span></div>
-            </div>
-        </div>`;
-    }).join('') + `</div>`;
+    cont.innerHTML = `<div class="product-grid">` + list.map(productCardHtml).join('') + `</div>`;
+}
+
+function productCardHtml(p) {
+    const total = totalStockForProduct(p);
+    const dot = productStatusClass(p);
+    const sale = productHasClearanceVariant(p);
+    // Same optional, tap-to-reveal hint as the desktop POS grid — shows
+    // up on any filtered/searched card the moment that style has any
+    // size/color sitting in storage at either store. Never affects the
+    // card's own stock total, which stays display-only by design; and
+    // if nothing's in storage, no icon renders at all — the card looks
+    // exactly as it always has.
+    const siblings = productStorageSiblings(p.id);
+    const storageHint = siblings.length
+        ? `<i class="fas fa-box-archive storage-hint-icon" onclick="toggleStorageSiblingHint(event, ${p.id})"></i>`
+        : '';
+    return `<div class="pcard" onclick="openProductSheet(${p.id})">
+        <div class="pcard-img-wrap">
+            ${photoTagHTML(p.image_url, '', true)}
+            ${sale ? `<span class="pcard-sale">NUOLAIDA</span>` : ''}
+            <span class="pcard-stock-dot ${dot}"></span>
+        </div>
+        <div class="pcard-body">
+            <div class="pcard-name">${escapeHtml(p.name)} ${storageHint}</div>
+            <div class="pcard-meta"><span>${escapeHtml(p.base_barcode || '—')}</span><span class="pcard-total">${total} vnt.</span></div>
+        </div>
+    </div>`;
 }
 
 // Every size/color of this product currently in storage, at either store
@@ -1834,9 +2053,19 @@ function findVariantBySkuLocal(code) {
     return null;
 }
 
+let openSheetScannedVariantId = null;
 function openProductSheet(productId, scannedVariantId) {
     const p = products.find(x => x.id === productId);
     if (!p) return;
+    openSheetScannedVariantId = scannedVariantId;
+    openSheetOutdated = false;
+    renderProductSheet(p, scannedVariantId);
+    document.getElementById('productScrim').classList.add('open');
+    document.getElementById('productSheet').classList.add('open');
+    if (scannedVariantId) setTimeout(() => document.querySelector(`#psBody .size-card[data-vid="${scannedVariantId}"]`)?.scrollIntoView({ block: 'center' }), 60);
+}
+
+function renderProductSheet(p, scannedVariantId) {
     const psImg = document.getElementById('psImg');
     setImgOrPlaceholder(psImg, p.image_url || '');
     // No cover photo yet + manager/admin: the placeholder itself is the
@@ -1888,9 +2117,6 @@ function openProductSheet(productId, scannedVariantId) {
     }).join('');
 
     document.getElementById('psBody').innerHTML = body || `<div class="empty-state"><i class="fas fa-box-open"></i><div>Šis modelis dar neturi dydžių.</div></div>`;
-    document.getElementById('productScrim').classList.add('open');
-    document.getElementById('productSheet').classList.add('open');
-    if (scannedVariantId) setTimeout(() => document.querySelector(`#psBody .size-card[data-vid="${scannedVariantId}"]`)?.scrollIntoView({ block: 'center' }), 60);
 }
 
 function closeProductSheet() {
@@ -1932,11 +2158,15 @@ function findVariant(variantId) {
 }
 
 function toggleTransferForm(variantId) {
-    const box = document.getElementById('tf-' + variantId);
+    let box = document.getElementById('tf-' + variantId);
     if (!box) return;
     const isOpen = box.classList.contains('open');
     document.querySelectorAll('.transfer-form.open').forEach(el => { el.classList.remove('open'); el.innerHTML = ''; });
-    if (isOpen) return;
+    if (openSheetOutdated) { // stock changed while a form was open
+        refreshOpenProductSheet(null);
+        box = document.getElementById('tf-' + variantId);
+    }
+    if (isOpen || !box) return;
 
     const found = findVariant(variantId);
     if (!found) return;
@@ -2015,7 +2245,8 @@ async function submitTransferRequest(variantId) {
     if (error) { toast(error.message, 'error'); return; }
     toast(`Užklausa ${data.request_number} išsiųsta.`, 'success');
     document.getElementById('tf-' + variantId).classList.remove('open');
-    await loadCatalog();
+    await syncCatalog();
+    if (openSheetOutdated) refreshOpenProductSheet(null);
     await loadRequests();
 }
 
@@ -2148,7 +2379,7 @@ async function approveAndShip(id, fromStatus) {
     if (b.error) { toast(b.error.message, 'error'); await loadRequests(); return; }
     toast('Išsiųsta — parduotuvė gali priimti (Kelyje)', 'success');
     await loadRequests();
-    await loadCatalog();
+    await syncCatalog();
 }
 
 async function manageRequest(id, newStatus) {
@@ -2156,7 +2387,7 @@ async function manageRequest(id, newStatus) {
     if (error) { toast(error.message, 'error'); return; }
     toast('Užklausa atnaujinta: ' + (REQ_STATUS_LABELS[newStatus] || newStatus), 'success');
     await loadRequests();
-    await loadCatalog();
+    await syncCatalog();
 }
 
 /* ============================================================
@@ -2787,19 +3018,6 @@ async function markNoteReviewedMobile(id) {
    the POS, or a status update from another device) pings, buzzes, and
    flips the red dot on regardless of which screen is currently open.
    ============================================================ */
-let inventoryReloadTimer = null;
-function queueInventoryReload() {
-    // Coalesces a burst of individual sales (each one touches `inventory`)
-    // into a single catalog refetch a couple seconds later, instead of
-    // reloading the whole grid on every single unit sold across both
-    // stores during a rush — same reasoning as the POS's own realtime
-    // patch debounce, just simplified to a plain refetch since this tool
-    // is read-mostly and a 2s lag on stock counts is a fine trade for not
-    // hammering the network on a phone.
-    if (inventoryReloadTimer) clearTimeout(inventoryReloadTimer);
-    inventoryReloadTimer = setTimeout(() => { inventoryReloadTimer = null; loadCatalog(); }, 2000);
-}
-
 let realtimeReconnectTimer = null;
 
 function subscribeRealtime() {
@@ -2819,8 +3037,10 @@ function subscribeRealtime() {
             toast('Užklausų sąrašas atnaujintas.', 'info');
             loadRequests();
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory' }, () => {
-            queueInventoryReload();
+        // One row per change to any product: stock, price, name, photo... from
+        // any device (INSERT only: the nightly clean-up of this log is no news).
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'catalog_changes' }, () => {
+            queueCatalogSync();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
             // Pardavimai only cares about today's own screen — a change
@@ -2833,6 +3053,8 @@ function subscribeRealtime() {
     ch.subscribe((status) => {
             // A channel we replaced or removed on purpose — not a drop.
             if (ch !== realtimeChannel) return;
+            // Announcements made before we were connected never arrive: ask.
+            if (status === 'SUBSCRIBED') queueCatalogSync();
             // Self-healing: a phone that gets backgrounded, locked, loses
             // signal in a stockroom, or just sits open for a full shift
             // will eventually see its socket drop. Reconnect instead of
@@ -2852,22 +3074,31 @@ function subscribeRealtime() {
 // shows old data": re-arms the Realtime auth token (in case the app was
 // backgrounded through a token refresh), rebuilds the channel from
 // scratch (cheaper and more reliable than trusting a possibly-half-dead
-// socket to recover on its own), and reloads the catalog + transfer
+// socket to recover on its own), and catches up the catalog + transfer
 // requests — the two screens where "something changed" actually matters
 // here. Wired to `visibilitychange` (phone unlocked / app foregrounded —
 // exactly the "tapped the notification" path) and `online` (wifi/data
 // came back).
-async function forceResync() {
+let pageHiddenAt = 0;
+async function forceResync(sleptMs) {
     if (!PROFILE) return; // not logged in yet — checkSession()/login() handles that path
     try {
         const { data } = await sb.auth.getSession();
         if (data && data.session) sb.realtime.setAuth(data.session.access_token);
     } catch (e) {}
     subscribeRealtime();
-    await Promise.all([loadCatalog(), loadRequests(), isPageActive('sales') ? refreshSalesPage() : null]);
+    // A request that was in flight through a real sleep or a lost connection is
+    // probably dead. Just glancing at another app must not restart a download.
+    if (catalogRequest && sleptMs > 30000) catalogRequest.abort();
+    await Promise.all([syncCatalog(), loadRequests(), isPageActive('sales') ? refreshSalesPage() : null]);
+    maybeFullRefresh();
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') forceResync(); });
-window.addEventListener('online', forceResync);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { pageHiddenAt = Date.now(); return; }
+    lastUserActivityAt = Date.now(); // someone just opened it
+    forceResync(pageHiddenAt ? Date.now() - pageHiddenAt : 0);
+});
+window.addEventListener('online', () => forceResync(Infinity));
 
 /* ============================================================
    PUSH NOTIFICATIONS — admin accounts only (matches the existing
@@ -3038,7 +3269,7 @@ function attachPullToRefresh(scrollEl, onRefresh) {
     }, { passive: true });
 }
 
-attachPullToRefresh(document.getElementById('gridScroll'), async () => { await loadCatalog(); toast('Katalogas atnaujintas.', 'success'); });
+attachPullToRefresh(document.getElementById('gridScroll'), async () => { (await loadCatalog('pull')) ? toast('Katalogas atnaujintas.', 'success') : toast('Nepavyko atnaujinti katalogo.', 'error'); });
 attachPullToRefresh(document.getElementById('reqBody'), async () => { await loadRequests(); toast('Užklausos atnaujintos.', 'success'); });
 attachPullToRefresh(document.getElementById('salesLineList'), async () => { await refreshSalesPage(); toast('Pardavimai atnaujinti.', 'success'); });
 
@@ -3814,7 +4045,7 @@ async function mcSaveProduct() {
         if (galErr) toast('Papildomų nuotraukų išsaugoti nepavyko: ' + galErr.message, 'error');
     }
     toast('Modelis išsaugotas.', 'success');
-    await loadCatalog(); // refreshes the shared `products` catalog the whole app reads from
+    await syncCatalog(); // refreshes the shared `products` catalog the whole app reads from
     mcEditingProductId = data.product_id;
     openCatalogProductEdit(mcEditingProductId); // reload so the new sizes now show as live steppers with real stock
 }
